@@ -44,7 +44,10 @@ namespace CozyMods.Appearance
         private int nodes, vertices;
 
         public Transform Clone(Transform source, Transform parent, Func<Material, int, Material> material, bool activate,
-            bool preserveMorphWeights, Func<Transform, Transform> bindBone = null)
+            bool preserveMorphWeights) => CloneWithBones(source, parent, material, activate, preserveMorphWeights, null);
+
+        internal Transform CloneWithBones(Transform source, Transform parent, Func<Material, int, Material> material, bool activate,
+            bool preserveMorphWeights, Func<Transform, Transform> bindBone)
         {
             var hierarchy = new Dictionary<Transform, Transform>();
             int startingVertices = vertices;

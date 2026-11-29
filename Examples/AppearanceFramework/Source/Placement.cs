@@ -15,7 +15,8 @@ namespace CozyMods.Appearance
         private readonly GameObject actor, skeleton;
         private readonly Transform face, hair, torso, bodyParts, bodyVisuals, neck;
         private readonly PCDEquipmentManager equipment;
-        private readonly BodyRegions limbs;
+        private BodyRegions limbs;
+        private BodyRegions Limbs => limbs ??= new BodyRegions(skeleton.GetComponent<PBSkeleton>());
         private readonly List<GameObject> roots = new List<GameObject>();
         private readonly List<Material> materials = new List<Material>();
         private readonly List<EquipmentVisual> equipmentVisuals = new List<EquipmentVisual>();
@@ -43,7 +44,6 @@ namespace CozyMods.Appearance
             neck = body?.Find("BoneRenderer/Spine/Line3D_Mesh/Line3D_Skin");
             if (face == null || hair == null || torso == null || equipment == null)
                 throw new InvalidDataException("Appearance target does not have the Human avatar anchors.");
-            limbs = new BodyRegions(body, bones);
         }
 
         public void Apply(IReadOnlyList<LoadedAppearance> appearances)
@@ -101,7 +101,7 @@ namespace CozyMods.Appearance
                 {
                     var target = BodyAnchor(part.Anchor);
                     var stockMaterials = BodyRegions.IsLimb(part.Anchor)
-                        ? limbs.Renderers(part.Anchor).FirstOrDefault()?.sharedMaterials ?? baseMaterials
+                        ? Limbs.Renderers(part.Anchor).FirstOrDefault()?.sharedMaterials ?? baseMaterials
                         : baseMaterials;
                     if (part.HideOriginal) fixedMasks.UnionWith(BodyRenderers(part.Anchor));
                     AttachPart(appearance, part, target, stockMaterials, palette);
@@ -133,13 +133,13 @@ namespace CozyMods.Appearance
             "BodyParts" => bodyParts,
             "BodyVisuals" => bodyVisuals,
             "Neck" => neck,
-            _ when BodyRegions.IsLimb(anchor) => limbs.Anchor(anchor),
+            _ when BodyRegions.IsLimb(anchor) => Limbs.Anchor(anchor),
             _ => throw new InvalidDataException("Unknown body appearance anchor.")
         };
 
         private IEnumerable<Renderer> BodyRenderers(string anchor)
         {
-            if (BodyRegions.IsLimb(anchor)) return limbs.Renderers(anchor);
+            if (BodyRegions.IsLimb(anchor)) return Limbs.Renderers(anchor);
             var root = BodyAnchor(anchor);
             return root == null ? Array.Empty<Renderer>() : nativeRenderers.Where(renderer => renderer.transform.IsChildOf(root));
         }
@@ -168,7 +168,7 @@ namespace CozyMods.Appearance
                 if (definition.Prefab > 0)
                 {
                     palette.Add(key, TintMaterial(stock[definition.Prefab][definition.Name].First(), color, texture,
-                        appearance.UsesGlb || model != null));
+                        appearance.UsesGlb || model != null, useModelTexture: model != null));
                     continue;
                 }
 
@@ -176,7 +176,7 @@ namespace CozyMods.Appearance
                 if (shader == null) throw new InvalidDataException("The requested appearance shader is unavailable: " + definition.Shader);
                 var material = new Material(shader);
                 materials.Add(material);
-                SetMaterialProperties(material, color, texture, useBaseProperties: true);
+                SetMaterialProperties(material, color, texture, useBaseProperties: true, useModelTexture: true);
                 palette.Add(key, material);
             }
             return palette;
@@ -263,7 +263,7 @@ namespace CozyMods.Appearance
             Dictionary<string, Material> palette)
         {
             var material = SlotMaterials(appearance, part, stockMaterials, palette);
-            var joints = part.LimbBones?.ToDictionary(pair => pair.Key, pair => limbs.Joint(part.Anchor, pair.Value));
+            var joints = part.LimbBones?.ToDictionary(pair => pair.Key, pair => Limbs.Joint(part.Anchor, pair.Value));
             if (joints?.Values.Any(joint => joint == null) == true)
                 throw new InvalidDataException("Appearance limb joints do not match the native IK chain.");
             Func<Transform, Transform> bindBone = joints == null ? null :
@@ -288,16 +288,18 @@ namespace CozyMods.Appearance
             copy.localScale = VisualImport.Vector(part.Scale, scale);
         }
 
-        private Material TintMaterial(Material material, Color? color, Texture2D texture = null, bool useBaseProperties = false)
+        private Material TintMaterial(Material material, Color? color, Texture2D texture = null, bool useBaseProperties = false,
+            bool useModelTexture = false)
         {
             if (color == null && texture == null) return material;
             var owned = new Material(material);
             materials.Add(owned);
-            SetMaterialProperties(owned, color, texture, useBaseProperties);
+            SetMaterialProperties(owned, color, texture, useBaseProperties, useModelTexture);
             return owned;
         }
 
-        private static void SetMaterialProperties(Material material, Color? color, Texture2D texture, bool useBaseProperties)
+        private static void SetMaterialProperties(Material material, Color? color, Texture2D texture, bool useBaseProperties,
+            bool useModelTexture)
         {
             if (color is Color tint)
             {
@@ -311,6 +313,7 @@ namespace CozyMods.Appearance
                 material.HasProperty("_MainTex") ? "_MainTex" : null;
             if (slot == null) return;
             material.SetTexture(slot, texture);
+            if (!useModelTexture) return;
             material.SetTextureScale(slot, Vector2.one);
             material.SetTextureOffset(slot, Vector2.zero);
             if (slot == "_AlbedoMap") material.EnableKeyword("_MK_ALBEDO_MAP");
@@ -342,7 +345,8 @@ namespace CozyMods.Appearance
             var source = string.IsNullOrEmpty(path) ? root : root.Find(path);
             if (source == null || target == null)
                 throw new InvalidDataException("Appearance part or its target anchor is missing.");
-            var combined = import.Clone(source, target, material, activate, appearance.UsesGlb, bindBone);
+            var combined = bindBone == null ? import.Clone(source, target, material, activate, appearance.UsesGlb) :
+                import.CloneWithBones(source, target, material, activate, appearance.UsesGlb, bindBone);
             roots.Add(combined.gameObject);
             return combined;
         }

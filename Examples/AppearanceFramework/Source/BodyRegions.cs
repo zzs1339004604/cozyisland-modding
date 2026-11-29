@@ -14,9 +14,9 @@ namespace CozyMods.Appearance
             region is "LeftArm" or "RightArm" or "LeftLeg" or "RightLeg" or
                 "LeftHand" or "RightHand" or "LeftFoot" or "RightFoot";
 
-        internal BodyRegions(Transform body, PBSkeleton bones)
+        internal BodyRegions(PBSkeleton bones)
         {
-            var limbs = body?.Find("Limbs");
+            var limbs = bones.GetBoneTransform("Body")?.Find("Limbs");
             if (limbs != null)
             {
                 foreach (var chain in limbs.GetComponentsInChildren<PCDIK>(true))

@@ -258,7 +258,11 @@ namespace CozyMods.Appearance
 
                 var prefab = pack.Bundle.Value.LoadAsset<GameObject>(entry.Prefab);
                 if (prefab == null) throw new InvalidDataException("The appearance bundle is missing " + entry.Prefab + ".");
-                loaded = new LoadedAppearance(entry, prefab);
+                var materials = entry.Materials?.Values.Any(value => value.ModelMaterial != null) == true
+                    ? prefab.GetComponentsInChildren<Renderer>(true).SelectMany(renderer => renderer.sharedMaterials)
+                        .Where(material => material != null).Distinct().ToArray()
+                    : null;
+                loaded = new LoadedAppearance(entry, prefab, modelMaterials: materials);
                 pack.Loaded[entry.Id] = loaded;
                 return loaded;
             }
@@ -304,7 +308,7 @@ namespace CozyMods.Appearance
                 return null;
             }
 
-            var loaded = new LoadedAppearance(entry, root.gameObject, usesGlb: true);
+            var loaded = new LoadedAppearance(entry, root.gameObject, usesGlb: true, modelMaterials: pack.Model.Materials);
             pack.Loaded[entry.Id] = loaded;
             return loaded;
         }

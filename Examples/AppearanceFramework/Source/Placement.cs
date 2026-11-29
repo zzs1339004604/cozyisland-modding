@@ -15,6 +15,7 @@ namespace CozyMods.Appearance
         private readonly GameObject actor, skeleton;
         private readonly Transform face, hair, torso, bodyParts, bodyVisuals, neck;
         private readonly PCDEquipmentManager equipment;
+        private readonly BodyRegions limbs;
         private readonly List<GameObject> roots = new List<GameObject>();
         private readonly List<Material> materials = new List<Material>();
         private readonly List<EquipmentVisual> equipmentVisuals = new List<EquipmentVisual>();
@@ -42,6 +43,7 @@ namespace CozyMods.Appearance
             neck = body?.Find("BoneRenderer/Spine/Line3D_Mesh/Line3D_Skin");
             if (face == null || hair == null || torso == null || equipment == null)
                 throw new InvalidDataException("Appearance target does not have the Human avatar anchors.");
+            limbs = new BodyRegions(body, bones);
         }
 
         public void Apply(IReadOnlyList<LoadedAppearance> appearances)
@@ -74,7 +76,7 @@ namespace CozyMods.Appearance
         private void ApplyParts(LoadedAppearance appearance)
         {
             var entry = appearance.Entry;
-            var palette = ReadMaterials(entry.Materials, appearance.UsesGlb);
+            var palette = ReadMaterials(appearance);
             if (entry.Slot == "Body")
             {
                 foreach (var anchor in entry.HideBody ?? Array.Empty<string>())
@@ -82,10 +84,14 @@ namespace CozyMods.Appearance
                     if (anchor == "DefaultClothing")
                         fixedMasks.UnionWith(nativeRenderers.Where(IsDefaultClothing));
                     else
-                        Mask(BodyAnchor(anchor));
+                        fixedMasks.UnionWith(BodyRenderers(anchor));
                 }
                 if (entry.BodyMaterial != null)
-                    ReplaceBodyMaterial(palette[entry.BodyMaterial]);
+                    ReplaceMaterials(nativeRenderers, palette[entry.BodyMaterial], IsHumanSkin);
+                foreach (var mapping in entry.BodyMaterials ?? Array.Empty<AppearanceBodyMaterial>())
+                    ReplaceMaterials(BodyRenderers(mapping.Anchor), palette[mapping.Material],
+                        stock => mapping.Slot == null || stock != null &&
+                            (stock.name == mapping.Slot || stock.name == mapping.Slot + " (Instance)"));
             }
 
             var baseMaterials = torso.GetComponent<Renderer>().sharedMaterials;
@@ -94,8 +100,11 @@ namespace CozyMods.Appearance
                 if (entry.Slot == "Body")
                 {
                     var target = BodyAnchor(part.Anchor);
-                    if (part.HideOriginal) Mask(target);
-                    AttachPart(appearance, part, target, baseMaterials, palette);
+                    var stockMaterials = BodyRegions.IsLimb(part.Anchor)
+                        ? limbs.Renderers(part.Anchor).FirstOrDefault()?.sharedMaterials ?? baseMaterials
+                        : baseMaterials;
+                    if (part.HideOriginal) fixedMasks.UnionWith(BodyRenderers(part.Anchor));
+                    AttachPart(appearance, part, target, stockMaterials, palette);
                     continue;
                 }
 
@@ -124,32 +133,64 @@ namespace CozyMods.Appearance
             "BodyParts" => bodyParts,
             "BodyVisuals" => bodyVisuals,
             "Neck" => neck,
+            _ when BodyRegions.IsLimb(anchor) => limbs.Anchor(anchor),
             _ => throw new InvalidDataException("Unknown body appearance anchor.")
         };
 
-        private Dictionary<string, Material> ReadMaterials(Dictionary<string, AppearanceMaterial> definitions, bool usesGlb)
+        private IEnumerable<Renderer> BodyRenderers(string anchor)
+        {
+            if (BodyRegions.IsLimb(anchor)) return limbs.Renderers(anchor);
+            var root = BodyAnchor(anchor);
+            return root == null ? Array.Empty<Renderer>() : nativeRenderers.Where(renderer => renderer.transform.IsChildOf(root));
+        }
+
+        private Dictionary<string, Material> ReadMaterials(LoadedAppearance appearance)
         {
             var palette = new Dictionary<string, Material>(StringComparer.Ordinal);
+            var definitions = appearance.Entry.Materials;
             if (definitions == null) return palette;
-            foreach (var group in definitions.GroupBy(pair => pair.Value.Prefab))
+            var stock = definitions.Values.Select(value => value.Prefab).Where(id => id > 0).Distinct().ToDictionary(id => id,
+                id => ES3ReferenceMgrBase.Current.GetPrefab(id, false).GetComponentsInChildren<Renderer>(true)
+                    .SelectMany(renderer => renderer.sharedMaterials).Where(material => material != null).ToLookup(material => material.name));
+            foreach (var (key, definition) in definitions)
             {
-                var originals = ES3ReferenceMgrBase.Current.GetPrefab(group.Key, false)
-                    .GetComponentsInChildren<Renderer>(true).SelectMany(renderer => renderer.sharedMaterials)
-                    .Where(material => material != null).ToLookup(material => material.name);
-                foreach (var pair in group)
-                    palette.Add(pair.Key, TintMaterial(originals[pair.Value.Name].First(), ReadTint(pair.Value.Color), usesGlb: usesGlb));
+                var model = definition.ModelMaterial == null ? null :
+                    appearance.ModelMaterials.Single(material => material.name == definition.ModelMaterial);
+                var tint = ReadTint(definition.Color);
+                if (!appearance.UsesGlb && definition.Prefab == 0)
+                {
+                    palette.Add(key, TintMaterial(model, tint, useBaseProperties: true));
+                    continue;
+                }
+
+                var color = tint ?? (appearance.UsesGlb ? model?.color : null);
+                var texture = model?.mainTexture as Texture2D;
+                if (definition.Prefab > 0)
+                {
+                    palette.Add(key, TintMaterial(stock[definition.Prefab][definition.Name].First(), color, texture,
+                        appearance.UsesGlb || model != null));
+                    continue;
+                }
+
+                var shader = Shader.Find("Universal Render Pipeline/" + definition.Shader);
+                if (shader == null) throw new InvalidDataException("The requested appearance shader is unavailable: " + definition.Shader);
+                var material = new Material(shader);
+                materials.Add(material);
+                SetMaterialProperties(material, color, texture, useBaseProperties: true);
+                palette.Add(key, material);
             }
             return palette;
         }
 
-        private void ReplaceBodyMaterial(Material replacement)
+        private void ReplaceMaterials(IEnumerable<Renderer> renderers, Material replacement, Func<Material, bool> match)
         {
-            foreach (var renderer in nativeRenderers)
+            foreach (var renderer in renderers)
             {
-                var original = renderer.sharedMaterials;
-                if (!original.Any(IsHumanSkin)) continue;
-                originalMaterials.Add(renderer, original);
-                renderer.sharedMaterials = original.Select(material => IsHumanSkin(material) ? replacement : material).ToArray();
+                var current = renderer.sharedMaterials;
+                var original = originalMaterials.TryGetValue(renderer, out var saved) ? saved : current;
+                if (!original.Any(match)) continue;
+                originalMaterials.TryAdd(renderer, original);
+                renderer.sharedMaterials = current.Select((material, index) => match(original[index]) ? replacement : material).ToArray();
             }
         }
 
@@ -166,7 +207,7 @@ namespace CozyMods.Appearance
             var stockRenderer = stock.GetComponentInChildren<MeshRenderer>(true);
             var stockMaterials = stockRenderer.sharedMaterials;
             Func<Material, int, Material> material;
-            if (appearance.UsesGlb)
+            if (appearance.UsesGlb || part.UseSourceMaterials)
                 material = SlotMaterials(appearance, part, stockMaterials, palette);
             else
             {
@@ -195,6 +236,7 @@ namespace CozyMods.Appearance
                     if (part.MaterialOverrides != null && part.MaterialOverrides.TryGetValue(slot, out var replacement))
                         return palette[replacement];
                     if (palette.TryGetValue(slot, out var selected)) return selected;
+                    if (part.UseSourceMaterials) return source;
                 }
 
                 var regular = stockMaterials[Math.Min(index, stockMaterials.Length - 1)];
@@ -221,7 +263,12 @@ namespace CozyMods.Appearance
             Dictionary<string, Material> palette)
         {
             var material = SlotMaterials(appearance, part, stockMaterials, palette);
-            var copy = Attach(appearance, part.Path, target, material, part.FollowThrough == null);
+            var joints = part.LimbBones?.ToDictionary(pair => pair.Key, pair => limbs.Joint(part.Anchor, pair.Value));
+            if (joints?.Values.Any(joint => joint == null) == true)
+                throw new InvalidDataException("Appearance limb joints do not match the native IK chain.");
+            Func<Transform, Transform> bindBone = joints == null ? null :
+                bone => joints.TryGetValue(bone.name, out var joint) ? joint : null;
+            var copy = Attach(appearance, part.Path, target, material, part.FollowThrough == null, bindBone);
             ApplyTransform(part, copy, copy.localPosition, copy.localRotation, copy.localScale);
             if (part.FollowAnchor != null)
                 copy.SetParent(BodyAnchor(part.FollowAnchor), worldPositionStays: true);
@@ -241,24 +288,32 @@ namespace CozyMods.Appearance
             copy.localScale = VisualImport.Vector(part.Scale, scale);
         }
 
-        private Material TintMaterial(Material material, Color? color, Texture2D texture = null, bool usesGlb = false)
+        private Material TintMaterial(Material material, Color? color, Texture2D texture = null, bool useBaseProperties = false)
         {
             if (color == null && texture == null) return material;
             var owned = new Material(material);
             materials.Add(owned);
+            SetMaterialProperties(owned, color, texture, useBaseProperties);
+            return owned;
+        }
+
+        private static void SetMaterialProperties(Material material, Color? color, Texture2D texture, bool useBaseProperties)
+        {
             if (color is Color tint)
             {
-                if (owned.HasProperty("_AlbedoColor")) owned.SetColor("_AlbedoColor", tint);
-                if (owned.HasProperty("_Color")) owned.SetColor("_Color", tint);
-                if (usesGlb && owned.HasProperty("_BaseColor")) owned.SetColor("_BaseColor", tint);
+                if (material.HasProperty("_AlbedoColor")) material.SetColor("_AlbedoColor", tint);
+                if (material.HasProperty("_Color")) material.SetColor("_Color", tint);
+                if (useBaseProperties && material.HasProperty("_BaseColor")) material.SetColor("_BaseColor", tint);
             }
-            if (texture != null)
-            {
-                if (owned.HasProperty("_AlbedoMap")) owned.SetTexture("_AlbedoMap", texture);
-                else if (usesGlb && owned.HasProperty("_BaseMap")) owned.SetTexture("_BaseMap", texture);
-                else if (owned.HasProperty("_MainTex")) owned.SetTexture("_MainTex", texture);
-            }
-            return owned;
+            if (texture == null) return;
+            var slot = material.HasProperty("_AlbedoMap") ? "_AlbedoMap" :
+                useBaseProperties && material.HasProperty("_BaseMap") ? "_BaseMap" :
+                material.HasProperty("_MainTex") ? "_MainTex" : null;
+            if (slot == null) return;
+            material.SetTexture(slot, texture);
+            material.SetTextureScale(slot, Vector2.one);
+            material.SetTextureOffset(slot, Vector2.zero);
+            if (slot == "_AlbedoMap") material.EnableKeyword("_MK_ALBEDO_MAP");
         }
 
         private static Color? ReadTint(string value) => string.IsNullOrEmpty(value) ? (Color?)null : ParseColor(value);
@@ -281,13 +336,13 @@ namespace CozyMods.Appearance
         }
 
         private Transform Attach(LoadedAppearance appearance, string path, Transform target,
-            Func<Material, int, Material> material, bool activate = true)
+            Func<Material, int, Material> material, bool activate = true, Func<Transform, Transform> bindBone = null)
         {
             var root = appearance.Prefab.transform;
             var source = string.IsNullOrEmpty(path) ? root : root.Find(path);
             if (source == null || target == null)
                 throw new InvalidDataException("Appearance part or its target anchor is missing.");
-            var combined = import.Clone(source, target, material, activate, appearance.UsesGlb);
+            var combined = import.Clone(source, target, material, activate, appearance.UsesGlb, bindBone);
             roots.Add(combined.gameObject);
             return combined;
         }
@@ -359,12 +414,6 @@ namespace CozyMods.Appearance
                 if (!hidden.ContainsKey(renderer)) hidden.Add(renderer, renderer.forceRenderingOff);
                 renderer.forceRenderingOff = true;
             }
-        }
-
-        private void Mask(Transform anchor)
-        {
-            if (anchor != null)
-                fixedMasks.UnionWith(nativeRenderers.Where(renderer => renderer.transform.IsChildOf(anchor)));
         }
 
         private static Vector3 RelativeScale(Transform value, Transform root)

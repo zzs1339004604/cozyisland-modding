@@ -16,6 +16,7 @@ namespace CozyMods.Appearance
         private readonly List<Object> assets = new List<Object>();
 
         public GameObject Root { get; }
+        public Material[] Materials { get; }
 
         // The store calls this from Unity's synchronization context. Only decoding is done on a worker.
         public static async Task<GlbModel> LoadAsync(byte[] glb, CancellationToken cancellationToken)
@@ -35,7 +36,7 @@ namespace CozyMods.Appearance
                 Root = new GameObject("Appearance model");
                 Root.transform.SetParent(owner.transform, false);
 
-                var materials = CreateMaterials(data, cancellationToken);
+                Materials = CreateMaterials(data, cancellationToken);
                 var nodes = new Transform[data.Nodes.Length];
                 for (int i = 0; i < nodes.Length; i++)
                 {
@@ -84,7 +85,7 @@ namespace CozyMods.Appearance
                             skinned.SetBlendShapeWeight(j, weights[j] * 100);
                         renderer = skinned;
                     }
-                    renderer.sharedMaterials = geometry.Materials.Select(index => index < 0 ? null : materials[index]).ToArray();
+                    renderer.sharedMaterials = geometry.Materials.Select(index => index < 0 ? null : Materials[index]).ToArray();
                 }
             }
             catch

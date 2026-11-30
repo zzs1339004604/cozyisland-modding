@@ -27,14 +27,19 @@ namespace CozyMods.Appearance
         public string Id, Name, Slot, Prefab, Color, NativeOwner, NativeItem, BodyMaterial;
         public string[] HideBody;
         public Dictionary<string, AppearanceMaterial> Materials;
+        public AppearanceBodyMaterial[] BodyMaterials;
         public AppearancePart[] Parts;
+    }
+
+    public sealed class AppearanceBodyMaterial
+    {
+        public string Anchor, Material, Slot;
     }
 
     public sealed class AppearanceMaterial
     {
         public long Prefab;
-        public string Name;
-        public string Color;
+        public string Name, Color, ModelMaterial, Shader;
     }
 
     internal sealed class AppearanceCatalog
@@ -49,7 +54,8 @@ namespace CozyMods.Appearance
         public bool Share { get; set; }
         public bool AllowSave { get; set; }
         public AppearanceEntry[] Entries { get; set; }
-        internal bool UsesGlb => SchemaVersion == 2;
+        internal bool UsesGlb => SchemaVersion == 2 && Model != null;
+        internal bool IsModelFree => SchemaVersion == 2 && Model == null;
     }
 
     internal sealed class LoadedAppearance
@@ -57,12 +63,14 @@ namespace CozyMods.Appearance
         public readonly AppearanceEntry Entry;
         public readonly GameObject Prefab;
         public readonly bool UsesGlb;
+        public readonly Material[] ModelMaterials;
 
-        public LoadedAppearance(AppearanceEntry entry, GameObject prefab, bool usesGlb = false)
+        public LoadedAppearance(AppearanceEntry entry, GameObject prefab, bool usesGlb = false, Material[] modelMaterials = null)
         {
             Entry = entry;
             Prefab = prefab;
             UsesGlb = usesGlb;
+            ModelMaterials = modelMaterials;
         }
     }
 
@@ -125,22 +133,32 @@ namespace CozyMods.Appearance
             {
                 if (entry == null || !IsSlug(entry.Id) || !ids.Add(entry.Id) || !ValidText(entry.Name) ||
                     !AppearanceSlots.All.Contains(entry.Slot) ||
-                    (catalog.UsesGlb ? entry.Prefab != null && !NodePath(entry.Prefab) : !AssetPath(entry.Prefab, ".prefab")) ||
-                    (entry.Color?.Length ?? 0) > 64 || entry.Parts == null ||
-                    entry.Parts.Length == 0 || entry.Parts.Length > 32)
+                    (entry.Color?.Length ?? 0) > 64 || entry.Parts == null || entry.Parts.Length > 32)
                     throw new InvalidDataException("Invalid appearance entry.");
-                if (entry.Materials != null && (entry.Materials.Count > 16 ||
-                    entry.Materials.Any(pair => !ValidText(pair.Key) || pair.Value == null || pair.Value.Prefab <= 0 ||
-                        !ValidText(pair.Value.Name) || pair.Value.Color?.Length > 64)))
+                if (entry.Materials != null && (entry.Materials.Count > 64 ||
+                    entry.Materials.Any(pair => !ValidText(pair.Key) || !IsMaterial(pair.Value, catalog))))
                     throw new InvalidDataException("Invalid appearance palette.");
                 bool body = entry.Slot == "Body";
                 if ((entry.NativeOwner != null || entry.NativeItem != null) &&
                     (body || !IsSlug(entry.NativeOwner) || !IsSlug(entry.NativeItem)))
                     throw new InvalidDataException("Invalid native equipment mapping.");
                 if ((entry.BodyMaterial != null && (!body || entry.Materials?.ContainsKey(entry.BodyMaterial) != true)) ||
-                    (entry.HideBody != null && (!body || entry.HideBody.Length > 8 ||
-                        entry.HideBody.Any(anchor => !IsBodyAnchor(anchor) && anchor != "DefaultClothing"))))
+                    (entry.HideBody != null && (!body || entry.HideBody.Length > 16 ||
+                        entry.HideBody.Any(anchor => !IsBodyAnchor(anchor) && anchor != "DefaultClothing"))) ||
+                    (entry.BodyMaterials != null && (!body || entry.BodyMaterials.Length > 32 ||
+                        entry.BodyMaterials.Any(mapping => mapping == null || !IsBodyAnchor(mapping.Anchor) ||
+                            !ValidText(mapping.Material) || entry.Materials?.ContainsKey(mapping.Material) != true ||
+                            mapping.Slot != null && !ValidText(mapping.Slot)))))
                     throw new InvalidDataException("Invalid body appearance options.");
+                var changesBody = entry.HideBody?.Length > 0 || entry.BodyMaterial != null || entry.BodyMaterials?.Length > 0;
+                if (catalog.IsModelFree)
+                {
+                    if (!changesBody || entry.Prefab != null || entry.Parts.Length != 0)
+                        throw new InvalidDataException("An appearance without a model must only modify the original body.");
+                }
+                else if ((entry.Parts.Length == 0 && !changesBody) ||
+                    (catalog.UsesGlb ? entry.Prefab != null && !NodePath(entry.Prefab) : !AssetPath(entry.Prefab, ".prefab")))
+                    throw new InvalidDataException("Invalid appearance geometry.");
 
                 foreach (var part in entry.Parts)
                 {
@@ -156,7 +174,10 @@ namespace CozyMods.Appearance
                         (part.FollowAnchor != null && (!body || !IsBodyAnchor(part.FollowAnchor))) ||
                         (part.FollowThrough != null && !body) ||
                         (part.BlinkBlendShape != null && (!body || !ValidText(part.BlinkBlendShape))) ||
-                        (part.MaterialOverrides != null && (part.MaterialOverrides.Count > 16 ||
+                        (part.UseSourceMaterials && catalog.SchemaVersion != 1) ||
+                        (part.LimbBones != null && (!body || !BodyRegions.IsLimb(part.Anchor) || part.FollowThrough != null ||
+                            part.LimbBones.Count > 16 || part.LimbBones.Any(pair => !ValidText(pair.Key) || pair.Value is < 0 or >= 16))) ||
+                        (part.MaterialOverrides != null && (part.MaterialOverrides.Count > 64 ||
                             part.MaterialOverrides.Any(pair => !ValidText(pair.Key) || pair.Value == null ||
                                 entry.Materials?.ContainsKey(pair.Value) != true))))
                         throw new InvalidDataException("Invalid appearance part options.");
@@ -166,7 +187,17 @@ namespace CozyMods.Appearance
         }
 
         private static bool IsBodyAnchor(string anchor) =>
-            anchor is "Face" or "Hair" or "Torso" or "BodyParts" or "BodyVisuals" or "Neck";
+            anchor is "Face" or "Hair" or "Torso" or "BodyParts" or "BodyVisuals" or "Neck" || BodyRegions.IsLimb(anchor);
+
+        private static bool IsMaterial(AppearanceMaterial material, AppearanceCatalog catalog)
+        {
+            if (material == null || material.Color?.Length > 64 ||
+                material.ModelMaterial != null && (catalog.IsModelFree || !ValidText(material.ModelMaterial))) return false;
+            return material.Prefab > 0
+                ? ValidText(material.Name) && material.Shader == null
+                : material.Prefab == 0 && material.Name == null && material.ModelMaterial != null &&
+                    (catalog.UsesGlb ? material.Shader is "Lit" or "Unlit" : material.Shader == null);
+        }
 
         private static bool ValidText(string value) => !string.IsNullOrWhiteSpace(value) && value.Length <= 100 && !value.Any(char.IsControl);
 
@@ -174,7 +205,7 @@ namespace CozyMods.Appearance
         {
             1 => catalog.Model == null && catalog.Platform == Platform && AssetPath(catalog.Bundle, ".bundle"),
             2 => catalog.Platform == null && catalog.Bundle == null &&
-                AssetPath(catalog.Model, ".glb"),
+                (catalog.Model == null || AssetPath(catalog.Model, ".glb")),
             _ => false
         };
 

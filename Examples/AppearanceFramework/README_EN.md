@@ -6,7 +6,7 @@ The Appearance Mod Framework supports character skins and outfits from mods such
 
 ## Install and try it
 
-Install and enable Appearance Mod Framework 0.2.0 with GLB support, then install an appearance pack. Restart the game and open **Appearances** on the main menu or press F10 on an island. Start with [Sprout Cap](../SproutCap/README_EN.md).
+Install and enable the Appearance Mod Framework, then install an appearance pack. Open **Appearances** on the main menu or press F10 on an island. Start with [Sprout Cap](../SproutCap/README_EN.md). Restart when the game prompts you after enabling or updating the framework DLL. Once the framework is running, enable or disable asset-only packs from the main menu and change outfits in the game.
 
 ### Build and try it
 
@@ -19,9 +19,9 @@ Use these steps when maintaining the framework code. The same framework DLL supp
    ```
 
 2. In the game, open **Mods → Mod Creator → Open Work Folder**. If it opens an existing mod, go up one level to `Mods`. Create an `AppearanceFramework` folder there and copy in `mod.json`, the [cover image](preview.png), and the generated `Code/CozyMods.AppearanceFramework.dll`, keeping their paths.
-3. Place your chosen appearance pack in another folder under `Mods`. Enable both mods and restart the game. Choose **Appearances** on the main menu to select a body and clothing before entering an island. Press **F10** during play to open the same window. You can also change the shortcut or restore the default appearance there.
+3. Place your chosen appearance pack in another folder under `Mods` and enable it. Choose **Appearances** on the main menu to select a body and clothing before entering an island. Press **F10** during play to open the same window. You can also change the shortcut or restore the default appearance there.
 
-The host and guests need the same framework version to share appearances in a room. Received appearances go into a temporary cache. If the author allows saving, select the appearance under Room Appearances and choose **Save and Equip** to use it next time. Turning off automatic reception stops the local player from fetching missing assets. It also stops the host from fetching missing assets on behalf of guests. Installed or cached appearances remain available.
+The host and guests need a framework version that can read the shared appearance. Received appearances go into a temporary cache. If the author allows saving, select the appearance under Room Appearances and choose **Save and Equip** to use it next time. Turning off automatic reception stops the local player from fetching missing assets. It also stops the host from fetching missing assets on behalf of guests. Installed or cached appearances remain available.
 
 ## Make an appearance pack
 
@@ -51,6 +51,23 @@ Each entry has an `id`, `name`, wearable `slot`, and list of `parts` to attach. 
 
 Set `share` to `true` to share a GLB appearance in a room. Also set `allowSave` to `true` to let recipients save and equip it. The model and catalog together may be up to 8 MiB. The framework supplies attachment, materials, and animation behavior. [Entry fields](Source/AppearanceData.cs) · [Part fields](Source/PlacementVisuals.cs)
 
+### Set materials and models for individual limbs
+
+Appearance Mod Framework 0.3.0 supports `LeftArm`, `RightArm`, `LeftLeg`, `RightLeg`, `LeftHand`, `RightHand`, `LeftFoot`, and `RightFoot`. Set the minimum framework version to `0.3.0` in `mod.json` when using these features.
+
+- To keep the original geometry and joint movement, give each region a material in the body entry's `bodyMaterials`. For example, `[{"anchor":"LeftArm","material":"StripedSleeve"}]` applies the named palette material to the left arm. Set `slot` to the original material name to replace just that slot.
+- To replace a mesh, use the region as the part's `anchor` and set `hideOriginal` to hide the original mesh. The game's gloves and shoes control the visibility of replacement hands and feet. To hide the default shoes along with the other default clothing, use `hideBody: ["DefaultClothing"]`. Use a `Shoe` entry to replace shoes. Arm and leg parts attach to the chain's first joint. For a skinned mesh, use `limbBones` to map joint names to the game's existing IK chain. The joints are numbered `0` to `4` from start to end. Skin the mesh for this layout and preserve the corresponding joint positions and orientations.
+- A palette entry can use a game prefab's `prefab` and `name` and read base color and an embedded texture from a named GLB material via `modelMaterial`. For a separate shader, set `modelMaterial` and choose `shader` `Lit` or `Unlit`. Textures on original geometry use its existing UV layout.
+- Set `idleOffset` and `idlePeriod` in `followThrough` to add a resting sway to an ear or tail. The offset is the amplitude in the target parent's local space. The period is in seconds. Players who receive the appearance also see the sway.
+
+For a body that changes only existing parts, set an empty `parts: []` with `bodyMaterials`, `bodyMaterial`, or `hideBody`. A configuration with only original colors or visibility changes can omit `model` in `schemaVersion: 2`.
+
+### Add optional code
+
+A mod can declare `code` in `mod.json` and include a catalog and a model. The game loads the code through its mod runtime. Authors supply their code for their target platforms. At first activation or when reusing the same DLL, a mod that supports unloading and can be enabled or disabled from the main menu can set `requiresRestart: false`. Replacing a loaded DLL still requires a game restart.
+
+Room sharing sends the appearance catalog and model. Code runs locally for players who install the mod. Include geometry, materials, and motion in the shareable configuration so guests can render the same appearance. [Code mod API](../../Docs/API.md)
+
 ## Existing AssetBundle appearances
 
-The framework still supports `schemaVersion: 1` with `platform` (`win64` or `macos`), a `bundle` path, and Unity Prefab paths. Here too, `share` and `allowSave` control room sharing and saving. Build Unity-specific AssetBundles separately for each target platform. [Native asset authoring](../../Docs/Native-Authoring.md)
+The framework still supports `schemaVersion: 1` with `platform` (`win64` or `macos`), a `bundle` path, and Unity Prefab paths. From 0.3.0, use `useSourceMaterials: true` on a part to keep its authored Unity materials, or refer to a material under the prefab by name with `modelMaterial` in the palette. Use `share` and `allowSave` for sharing and saving on the same platform. Build AssetBundles separately for each target platform. [Native asset authoring](../../Docs/Native-Authoring.md)

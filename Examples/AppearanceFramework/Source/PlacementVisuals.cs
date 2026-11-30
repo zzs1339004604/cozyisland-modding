@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using Mirror;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -15,6 +16,8 @@ namespace CozyMods.Appearance
         public string Color;
         public long? NativeEquipment;
         public Dictionary<string, string> MaterialOverrides;
+        public bool UseSourceMaterials;
+        public Dictionary<string, int> LimbBones;
         public float[] Position;
         public float[] Rotation;
         public float[] Scale;
@@ -31,6 +34,8 @@ namespace CozyMods.Appearance
         public float[] EulerOffset;
         public float JointScale;
         public float[][] ScaleKeys;
+        public float[] IdleOffset;
+        public float IdlePeriod;
     }
 
     // Import only visual data. An appearance prefab is never instantiated.
@@ -39,7 +44,10 @@ namespace CozyMods.Appearance
         private int nodes, vertices;
 
         public Transform Clone(Transform source, Transform parent, Func<Material, int, Material> material, bool activate,
-            bool preserveMorphWeights)
+            bool preserveMorphWeights) => CloneWithBones(source, parent, material, activate, preserveMorphWeights, null);
+
+        internal Transform CloneWithBones(Transform source, Transform parent, Func<Material, int, Material> material, bool activate,
+            bool preserveMorphWeights, Func<Transform, Transform> bindBone)
         {
             var hierarchy = new Dictionary<Transform, Transform>();
             int startingVertices = vertices;
@@ -68,8 +76,8 @@ namespace CozyMods.Appearance
                         output.sharedMesh = mesh;
                         var bones = skinned.bones;
                         if (bones.Length > 192) throw new InvalidDataException("Appearance part exceeds the skinning bone limit.");
-                        output.bones = bones.Select(bone => MapBone(hierarchy, bone)).ToArray();
-                        output.rootBone = skinned.rootBone == null ? null : MapBone(hierarchy, skinned.rootBone);
+                        output.bones = bones.Select(bone => MapBone(hierarchy, bone, bindBone)).ToArray();
+                        output.rootBone = skinned.rootBone == null ? null : MapBone(hierarchy, skinned.rootBone, bindBone);
                         CheckVector(skinned.localBounds.center, 32);
                         CheckVector(skinned.localBounds.extents, 32);
                         output.localBounds = skinned.localBounds;
@@ -111,9 +119,15 @@ namespace CozyMods.Appearance
             }
         }
 
-        private static Transform MapBone(Dictionary<Transform, Transform> hierarchy, Transform bone)
+        private static Transform MapBone(Dictionary<Transform, Transform> hierarchy, Transform bone,
+            Func<Transform, Transform> bindBone)
         {
-            if (bone != null && hierarchy.TryGetValue(bone, out var copy)) return copy;
+            if (bone != null)
+            {
+                var bound = bindBone?.Invoke(bone);
+                if (bound != null) return bound;
+                if (hierarchy.TryGetValue(bone, out var copy)) return copy;
+            }
             throw new InvalidDataException("The skinning bones must be inside the appearance part.");
         }
 
@@ -202,9 +216,9 @@ namespace CozyMods.Appearance
     internal sealed class PlacementTailMotion : MonoBehaviour
     {
         private Transform modelBody, tailBase;
-        private Vector3 restPosition, modelOffset;
+        private Vector3 restPosition, modelOffset, idleOffset;
         private Quaternion modelRotation;
-        private float maxSwing, maxLengthChange;
+        private float maxSwing, maxLengthChange, idlePeriod;
 
         // Install while the part is inactive so PCDIK.Awake sees the configured chain.
         internal static void Install(Transform part, Transform body, AppearanceFollowThrough config)
@@ -220,6 +234,10 @@ namespace CozyMods.Appearance
                 !(config.JointScale > 0 && config.JointScale <= 32) ||
                 config.ScaleKeys is not { Length: >= 2 and <= 16 } || config.ScaleKeys.Any(key => !IsScaleKey(key)))
                 throw new InvalidDataException("Appearance follow-through has an invalid chain or scale curve.");
+            if (config.IdleOffset != null && (config.IdleOffset.Length != 3 ||
+                config.IdleOffset.Any(value => !(Mathf.Abs(value) <= 1)) ||
+                !(config.IdlePeriod >= .25f && config.IdlePeriod <= 60)))
+                throw new InvalidDataException("Appearance follow-through has an invalid idle offset or period.");
 
             var available = part.GetComponentsInChildren<SkinnedMeshRenderer>(true)
                 .SelectMany(renderer => renderer.bones).Distinct().ToLookup(bone => bone.name, StringComparer.Ordinal);
@@ -240,7 +258,7 @@ namespace CozyMods.Appearance
             chain.jointScaleCurve = new AnimationCurve(config.ScaleKeys.Select(key => new Keyframe(key[0], key[1], key[2], key[3])).ToArray());
             chain.jointScaleScaleCurve = AnimationCurve.Constant(0, 1, 1);
             chain.debugMode = true;
-            target.gameObject.AddComponent<PlacementTailMotion>().Follow(body, chain);
+            target.gameObject.AddComponent<PlacementTailMotion>().Follow(body, chain, config);
         }
 
         private static Transform FindDescendant(Transform part, string path)
@@ -255,7 +273,7 @@ namespace CozyMods.Appearance
             key[0] >= 0 && key[0] <= 1 && key[1] >= 0 && key[1] <= 32 &&
             Mathf.Abs(key[2]) <= 128 && Mathf.Abs(key[3]) <= 128;
 
-        private void Follow(Transform body, PCDIK chain)
+        private void Follow(Transform body, PCDIK chain, AppearanceFollowThrough config)
         {
             modelBody = body;
             tailBase = chain.startBone;
@@ -266,6 +284,11 @@ namespace CozyMods.Appearance
             chain.oriLength = length * 0.995f / chain.root.lossyScale.x;
             maxSwing = length / 5f;
             maxLengthChange = length / 32f;
+            if (config.IdleOffset != null)
+            {
+                idleOffset = new Vector3(config.IdleOffset[0], config.IdleOffset[1], config.IdleOffset[2]);
+                idlePeriod = config.IdlePeriod;
+            }
         }
 
         private void Update()
@@ -276,6 +299,12 @@ namespace CozyMods.Appearance
             Vector3 offset = modelBody.TransformPoint(modelOffset) - rest;
             float along = Vector3.Dot(offset, axis);
             Vector3 swing = Vector3.ClampMagnitude(offset - axis * along, maxSwing);
+            if (idlePeriod > 0)
+            {
+                double time = NetworkClient.active || NetworkServer.active ? NetworkTime.time : Time.time;
+                float phase = (float)(time % idlePeriod) / idlePeriod * 2 * Mathf.PI;
+                swing += transform.parent.TransformVector(idleOffset) * Mathf.Sin(phase);
+            }
             transform.position = rest + swing + axis * Mathf.Clamp(along, -maxLengthChange, maxLengthChange);
             transform.rotation = Quaternion.Slerp(transform.rotation, modelBody.rotation * modelRotation, 25f * Time.deltaTime);
         }
